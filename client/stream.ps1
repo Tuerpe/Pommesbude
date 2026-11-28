@@ -6,9 +6,14 @@
   Aufruf: powershell -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File stream.ps1 [-Stop] [-Voice]
   -Voice: nur dem Voice-Chat (Mumble) beitreten, OBS bleibt unberuehrt.
 #>
-param([switch]$Stop, [switch]$Voice)
+param([switch]$Stop, [switch]$Voice, [switch]$Legacy)
 
 $ErrorActionPreference = 'Stop'
+# Seit 1.2.0 gibt es die Pommesbude-App (Fenster mit Website + Stream-Steuerung). Ist sie installiert, reicht dieser
+# Launcher an sie weiter (z. B. direkt nach dem Update von einer aelteren Version). -Legacy erzwingt den alten Launcher,
+# -Stop und -Voice funktionieren weiter wie bisher.
+$appExe = Join-Path $env:LOCALAPPDATA 'stream-relay\app\Pommesbude.exe'
+if (-not $Stop -and -not $Voice -and -not $Legacy -and (Test-Path $appExe)) { Start-Process -FilePath $appExe -WorkingDirectory (Split-Path -Parent $appExe) | Out-Null; exit 0 }
 # Eigenes Konsolenfenster verstecken (falls ohne -WindowStyle Hidden gestartet).
 try {
     $hw = Add-Type -Name ConsoleWin -Namespace StreamRelay -PassThru -MemberDefinition '[DllImport("kernel32.dll")] public static extern IntPtr GetConsoleWindow(); [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h, int n);'

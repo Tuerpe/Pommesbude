@@ -40,7 +40,8 @@ unzip -o pommesbude-server.zip -d /opt/pommesbude && /opt/pommesbude/server/inst
 cd /opt/pommesbude && git pull && ./server/install.sh
 ```
 Das Skript ist idempotent: `.env` bleibt, Nutzerdatenbank bleibt (Docker-Volume `stream-relay_web_data`), Image wird neu gebaut, Container neu gestartet.
-Die Datei `VERSION` bestimmt die Client-Version, die der Server anbietet. Nach einem Update melden sich die Launcher der Streamer beim nächsten Start.
+Die Datei `VERSION` bestimmt die Client-Version, die der Server anbietet. Nach einem Update melden sich die Apps der Streamer beim nächsten Start (frühere PowerShell-Launcher ebenfalls; sie wechseln dabei zur App).
+Der Docker-Build von `web` baut auch die Windows-App aus `app/` (eigene Build-Stufe mit dem .NET-SDK-Image, einmalig etwa 900 MB Download, danach im Cache) und legt `Pommesbude.exe` ins Client-Paket.
 `MIN_CLIENT_VERSION` in `web/server.js` anheben, wenn alte Clients nicht mehr funktionieren würden (z. B. geänderte Pfade oder Szenen), dann ist das Update für alle Pflicht.
 
 ## Betrieb
@@ -89,7 +90,7 @@ web ──HTTP──> mumble:6503/users  (mumble-ice: wer ist im Voice, per Ice 
 
 ## Voice (Mumble)
 
-- Ein Mumble-Server mit einem Server-Passwort (`MUMBLE_PASSWORD`). Nutzername im Voice = Website-Name. Die Website (`Voice beitreten`) und der Client (`Voice`-Verknüpfung, LIVE-Fenster) öffnen eine `mumble://name:passwort@domain:64738/`-Adresse, der Mumble-Client verbindet sich ohne Rückfrage.
+- Ein Mumble-Server mit einem Server-Passwort (`MUMBLE_PASSWORD`). Nutzername im Voice = Website-Name. Die Website (`Voice beitreten`) und die App (Knopf `Voice`) öffnen eine `mumble://name:passwort@domain:64738/`-Adresse, der Mumble-Client verbindet sich ohne Rückfrage.
 - TLS: Beim Start kopiert der `mumble`-Container das Let's-Encrypt-Zertifikat aus dem Caddy-Volume (`caddy_data`, read-only) nach `/data/tls`. `mumble-ice` prüft alle 10 Minuten, ob Caddy es erneuert hat, kopiert es dann neu und lässt Mumble es per `SIGUSR1` neu laden (ohne Neustart, niemand fliegt raus). Solange Caddy noch kein Zertifikat hat (erste Minuten nach der Installation), nutzt Mumble ein selbstsigniertes; danach einmal `docker compose restart mumble`.
 - Präsenz: `mumble-ice` liest die Nutzerliste über Ice (`icesecretread`) und liefert sie als `GET http://mumble:6503/users` nur im Docker-Netz. Die Website zeigt sie in der Kopfzeile, an den Namens-Chips und an den Stream-Kacheln (alle 500 ms per SSE bei Änderung).
 - Wer spricht: Ice kennt das nicht, deshalb hängt `mumble-ice` als Bot-Nutzer **website** (Server-Passwort, pymumble, selbst stumm) im Wurzelkanal und merkt sich, von wem Audio kommt. Er ist in Mumble als normaler Nutzer sichtbar; die Website blendet ihn aus.
@@ -100,7 +101,7 @@ web ──HTTP──> mumble:6503/users  (mumble-ice: wer ist im Voice, per Ice 
 ## Lokaler Test ohne VPS (Docker unter WSL oder Linux)
 
 ```bash
-mkdir -p ~/relay-test && cp -r server web client docs VERSION relay.example.json ~/relay-test/
+mkdir -p ~/relay-test && cp -r server web app client docs VERSION relay.example.json Setup.cmd ~/relay-test/
 cd ~/relay-test/server
 printf "DOMAIN=localhost\nPUBLIC_IP=<eigene-ip>\nHOOK_SUBNET=172.30.0.0/24\nSITE_NAME=Test\n" > .env
 sed -i "s|__PUBLIC_IP__|<eigene-ip>|" mediamtx.yml

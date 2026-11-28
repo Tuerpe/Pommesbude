@@ -21,7 +21,11 @@ param(
     [string]$ObsDir = 'C:\Program Files\obs-studio',
     [ValidateSet('', 'nvenc', 'amf', 'qsv', 'x264')]
     [string]$Encoder,
-    [switch]$Update
+    [switch]$Update,
+    # Von der Pommesbude-App gesetzt: auf deren Ende warten, App-Dateien ersetzen, installierte App danach starten.
+    [int]$AppPid = 0,
+    # Von Setup.cmd: nur die Voraussetzungen der App pruefen/nachinstallieren (siehe unten), sonst nichts tun.
+    [switch]$Prepare
 )
 
 $ErrorActionPreference = 'Stop'
@@ -29,8 +33,59 @@ $here = Split-Path -Parent $MyInvocation.MyCommand.Path
 $profileName = 'StreamRelay'
 $collectionName = 'StreamRelay'
 $launcherDir = Join-Path $env:LOCALAPPDATA 'stream-relay'
+$appDst = Join-Path $launcherDir 'app'
 
-function Fail($msg) { Write-Host "FEHLER: $msg" -ForegroundColor Red; if (-not $Update) { Read-Host 'Enter zum Beenden' | Out-Null }; exit 1 }
+function Start-InstalledApp { $exe = Join-Path $appDst 'Pommesbude.exe'; if (Test-Path $exe) { Start-Process -FilePath $exe -WorkingDirectory $appDst | Out-Null } }
+# Fehler: im Konsolenfenster zeigen. Lief das Setup unsichtbar fuer die App (-Update -AppPid), eine Notiz ablegen,
+# die die App beim naechsten Start anzeigt, und die bisherige App wieder starten.
+function Fail($msg) {
+    Write-Host "FEHLER: $msg" -ForegroundColor Red
+    if ($Update -and $AppPid) { try { New-Item -ItemType Directory -Force $launcherDir | Out-Null; [IO.File]::WriteAllText((Join-Path $launcherDir 'update-error.txt'), [string]$msg, (New-Object Text.UTF8Encoding $false)) } catch {} }
+    if (-not $Update) { Read-Host 'Enter zum Beenden' | Out-Null }
+    if ($Update -and $AppPid) { Start-InstalledApp }
+    exit 1
+}
+trap { Fail "$($_.Exception.Message) (Zeile $($_.InvocationInfo.ScriptLineNumber))" }
+
+# --- Voraussetzungen der Pommesbude-App --------------------------------------------
+# Die App (app\Pommesbude.exe) braucht .NET Framework 4.6.2+ (in Windows 10 ab Version 1607 und Windows 11 enthalten)
+# und die Microsoft-Edge-WebView2-Laufzeit (bei Windows 11 dabei, bei Windows 10 fast immer). Die Laufzeit wird bei
+# Bedarf nachinstalliert: per winget, sonst mit dem Installer von Microsoft.
+function Test-WebView2 {
+    foreach ($k in 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}', 'HKCU:\Software\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}') {
+        try { $pv = (Get-ItemProperty $k -ErrorAction Stop).pv; if ($pv -and $pv -ne '0.0.0.0') { return $true } } catch {}
+    }
+    return $false
+}
+function Test-DotNet { try { return ([int](Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\NET Framework Setup\NDP\v4\Full' -ErrorAction Stop).Release -ge 394802) } catch { return $false } }
+function Install-WebView2 {
+    Write-Host 'Die Microsoft-Edge-WebView2-Laufzeit fehlt (die Pommesbude-App braucht sie). Sie wird jetzt installiert, Windows fragt evtl. einmal nach Admin-Rechten ...' -ForegroundColor Yellow
+    if (Get-Command winget -ErrorAction SilentlyContinue) {
+        try { & winget install --id Microsoft.EdgeWebView2Runtime -e --accept-package-agreements --accept-source-agreements --silent } catch {}
+    }
+    if (Test-WebView2) { return }
+    try {
+        [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+        $tmp = Join-Path $env:TEMP 'MicrosoftEdgeWebview2Setup.exe'
+        Invoke-WebRequest -Uri 'https://go.microsoft.com/fwlink/p/?LinkId=2124703' -OutFile $tmp -UseBasicParsing -TimeoutSec 120
+        Start-Process -FilePath $tmp -ArgumentList '/silent', '/install' -Wait
+        Remove-Item $tmp -Force -ErrorAction SilentlyContinue
+    } catch { Write-Host "WebView2 konnte nicht automatisch installiert werden: $($_.Exception.Message)" -ForegroundColor Yellow }
+}
+# -Prepare (von Setup.cmd): nur pruefen, ob die App auf diesem PC laufen kann, und WebView2 bei Bedarf nachinstallieren.
+# Exit 0 = Setup.cmd startet die App (Anmeldung dort, die App ruft dieses Setup danach selbst auf), Exit 1 = Setup hier im Konsolenfenster.
+if ($Prepare) {
+    if (-not (Test-Path (Join-Path $here '..\app\Pommesbude.exe'))) { exit 1 }
+    if (-not (Test-DotNet)) { Write-Host '.NET Framework 4.6.2 oder neuer fehlt, die Pommesbude-App kann hier nicht laufen. Es geht mit dem Launcher weiter.' -ForegroundColor Yellow; exit 1 }
+    if (-not (Test-WebView2)) { Install-WebView2 }
+    if (Test-WebView2) { exit 0 }
+    Write-Host 'Ohne WebView2-Laufzeit geht es mit dem Launcher weiter (spaeter: Laufzeit installieren und Setup.cmd erneut ausfuehren).' -ForegroundColor Yellow
+    exit 1
+}
+
+# Die App hat sich zum Einrichten/Aktualisieren selbst beendet: kurz warten, bis sie wirklich weg ist.
+if ($AppPid) { try { Wait-Process -Id $AppPid -Timeout 30 -ErrorAction SilentlyContinue } catch {} }
+if (Get-Process Pommesbude -ErrorAction SilentlyContinue) { Fail 'Die Pommesbude-App laeuft noch. Bitte erst beenden (Symbol unten rechts > Beenden), dann erneut starten.' }
 
 # Version des Pakets (VERSION liegt im Paket-Root, eine Ebene ueber client/, oder direkt neben dem Skript)
 $pkgVersion = '0.0.0'
@@ -60,12 +115,7 @@ function Ensure-Obs {
             & winget $cmd --id OBSProject.OBSStudio -e --accept-package-agreements --accept-source-agreements
             if (-not (Test-Path $obsExe)) { $script:obsExe = 'C:\Program Files\obs-studio\bin\64bit\obs64.exe' }
             $v = Get-ObsVersion
-            if ($v -and $v -ge [version]'30.0') {
-                Write-Host "OBS $v ist installiert. Bitte OBS jetzt EINMAL starten, den Assistenten mit Abbrechen schliessen und OBS wieder beenden." -ForegroundColor Yellow
-                Read-Host 'Danach hier Enter druecken' | Out-Null
-                if (Get-Process obs64 -ErrorAction SilentlyContinue) { Fail 'OBS laeuft noch. Bitte beenden und Setup erneut starten.' }
-                return
-            }
+            if ($v -and $v -ge [version]'30.0') { Write-Host "OBS $v ist installiert." -ForegroundColor Green; return }
             Write-Host 'winget hat OBS nicht auf Version 30 oder neuer gebracht.' -ForegroundColor Yellow
         }
     }
@@ -80,19 +130,34 @@ Write-Host "OBS $ver gefunden." -ForegroundColor Green
 $cfg = Join-Path $env:APPDATA 'obs-studio'
 $profilesDir = Join-Path $cfg 'basic\profiles'
 $scenesDir = Join-Path $cfg 'basic\scenes'
+# Frisch installiertes OBS legt seine Einstellungen erst beim ersten Start an: einmal starten und warten, bis es beendet wurde.
+if ((-not (Test-Path $profilesDir) -or -not (Test-Path $scenesDir)) -and -not $Update) {
+    Write-Host ''
+    Write-Host 'OBS wurde auf diesem PC noch nie gestartet. Es oeffnet sich jetzt einmal:' -ForegroundColor Yellow
+    Write-Host '  1. den Assistenten mit "Abbrechen" schliessen' -ForegroundColor Yellow
+    Write-Host '  2. OBS wieder beenden (Fenster schliessen)' -ForegroundColor Yellow
+    Write-Host 'Danach geht es hier von selbst weiter.' -ForegroundColor Yellow
+    $p = Start-Process -FilePath $obsExe -WorkingDirectory (Split-Path -Parent $obsExe) -PassThru
+    $p.WaitForExit()
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    while ((Get-Process obs64 -ErrorAction SilentlyContinue) -and $sw.Elapsed.TotalSeconds -lt 600) { Start-Sleep 1 }
+    Start-Sleep 1
+}
 if (-not (Test-Path $profilesDir) -or -not (Test-Path $scenesDir)) {
-    Fail 'OBS wurde noch nie gestartet. Bitte OBS einmal oeffnen, den Assistenten abbrechen, schliessen, dann Skript erneut starten.'
+    Fail 'OBS hat seine Einstellungen noch nicht angelegt. Bitte OBS einmal oeffnen, den Assistenten abbrechen, schliessen, dann Setup erneut starten.'
 }
 
 # --- 1. Eingaben --------------------------------------------------------------
 if ($Update) {
     # Alles aus der bestehenden Installation, keine Rueckfragen
     if (-not $existingCfg) { Fail 'Keine bestehende Installation gefunden (launcher.json fehlt). Bitte normales Setup ausfuehren.' }
-    $Name = [string]$existingCfg.name
-    $Domain = [string]$existingCfg.domain
+    # Name/Stream-Key/Adresse nur dann aus der Installation, wenn sie nicht mitgegeben wurden
+    # (die App gibt sie mit, z. B. nach "Neuen Key erzeugen" auf der Website).
+    if (-not $Name) { $Name = [string]$existingCfg.name }
+    if (-not $Domain) { $Domain = [string]$existingCfg.domain }
     if (-not $Encoder -and $existingCfg.encoder) { $Encoder = [string]$existingCfg.encoder }
     $svcOld = Join-Path $profilesDir "$profileName\service.json"
-    if (Test-Path $svcOld) {
+    if (-not $StreamKey -and (Test-Path $svcOld)) {
         $tok = (Get-Content $svcOld -Raw | ConvertFrom-Json).settings.bearer_token
         if ($tok -match ':([0-9a-f]{48})$') { $StreamKey = $Matches[1] }
     }
@@ -330,11 +395,43 @@ $launcherCfg = [ordered]@{
 }
 [IO.File]::WriteAllText((Join-Path $launcherDir 'launcher.json'), ($launcherCfg | ConvertTo-Json), (New-Object Text.UTF8Encoding $false))
 
-# --- 7. Desktop-Verknuepfungen -------------------------------------------------
+# --- 6b. Pommesbude-App installieren (Fenster mit Website + Stream-Steuerung) ------------
+# Die App liegt im Paket unter app\ und braucht die Microsoft-Edge-WebView2-Laufzeit (bei Windows 11 dabei, bei Windows 10
+# fast immer). Fehlt die Laufzeit oder die App im Paket, bleibt es beim bisherigen Launcher mit seinen drei Verknuepfungen.
+$appSrc = Join-Path $here '..\app'
+$appInstalled = $false
+if (Test-Path (Join-Path $appSrc 'Pommesbude.exe')) {
+    if ((Test-DotNet) -and -not (Test-WebView2) -and -not $Update) { Install-WebView2 }
+    if ((Test-DotNet) -and (Test-WebView2)) {
+        New-Item -ItemType Directory -Force $appDst | Out-Null
+        Copy-Item (Join-Path $appSrc '*') $appDst -Recurse -Force
+        $appInstalled = $true
+        Write-Host 'Pommesbude-App installiert.' -ForegroundColor Green
+    } else {
+        Write-Host 'WebView2-Laufzeit oder .NET Framework 4.6.2 fehlt, die Pommesbude-App wird nicht installiert (es bleibt beim Launcher "Stream starten").' -ForegroundColor Yellow
+    }
+}
+if (-not $appInstalled -and (Test-Path $appDst)) { Remove-Item $appDst -Recurse -Force -ErrorAction SilentlyContinue }
+
+# --- 7. Verknuepfungen ---------------------------------------------------------
 $desktop = [Environment]::GetFolderPath('Desktop')
 $shell = New-Object -ComObject WScript.Shell
 foreach ($old in 'Stream Monitor 1', 'Stream Monitor 2', 'Stream Spiel') { Remove-Item (Join-Path $desktop "$old.lnk") -ErrorAction SilentlyContinue }
 $ps = "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe"
+if ($appInstalled) {
+    # Eine Verknuepfung fuer alles (Desktop + Startmenue); die drei Verknuepfungen des alten Launchers entfallen.
+    $appExe = Join-Path $appDst 'Pommesbude.exe'
+    foreach ($dir in @($desktop, [Environment]::GetFolderPath('Programs'))) {
+        $lnk = $shell.CreateShortcut((Join-Path $dir 'Pommesbude.lnk'))
+        $lnk.TargetPath = $appExe
+        $lnk.WorkingDirectory = $appDst
+        $lnk.IconLocation = "$appExe,0"
+        $lnk.Description = 'Streams ansehen, selbst streamen, Voice'
+        $lnk.Save()
+    }
+    foreach ($old in 'Stream starten', 'Stream Stop', 'Voice') { Remove-Item (Join-Path $desktop "$old.lnk") -ErrorAction SilentlyContinue }
+    Write-Host 'Verknuepfung "Pommesbude" angelegt (Desktop und Startmenue).' -ForegroundColor Green
+} else {
 $lnk = $shell.CreateShortcut((Join-Path $desktop 'Stream starten.lnk'))
 $lnk.TargetPath = $ps
 $lnk.Arguments = "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$launcherDir\stream.ps1`""
@@ -364,15 +461,24 @@ if ($voiceUrl) {
     $shortcuts = '"Stream starten", "Stream Stop" und "Voice"'
 } else { Remove-Item (Join-Path $desktop 'Voice.lnk') -ErrorAction SilentlyContinue }
 Write-Host "Desktop-Verknuepfungen angelegt: $shortcuts." -ForegroundColor Green
+}
 
 # --- 8. Zusammenfassung ---------------------------------------------------------
 Write-Host ''
 Write-Host '==================================================================' -ForegroundColor Cyan
 Write-Host " Fertig, $Name (Client-Version $pkgVersion)." -ForegroundColor Cyan
-Write-Host " Zuschauen (alle Streams): https://$Domain/"
-Write-Host ' Streamen: Doppelklick auf die DESKTOP-Verknuepfung "Stream starten" (nicht auf stream.ps1 im Paket), Bildschirm oder Fenster waehlen, fertig.'
-Write-Host ' Kamera:   im Auswahlfenster "Kamera zusaetzlich senden" oder "Nur Kamera", im LIVE-Fenster jederzeit an/aus.'
-if ($voiceUrl) { Write-Host ' Voice:    Doppelklick auf "Voice" (oder Knopf "Voice beitreten" auf der Website / im LIVE-Fenster), Mumble verbindet sich von selbst.' }
+if ($appInstalled) {
+    Write-Host ' Alles laeuft ueber die App "Pommesbude" (Desktop-Verknuepfung): Streams ansehen, Chat,'
+    Write-Host ' unten rechts "Stream starten", "Kamera an/aus", "Voice" und "Stream beenden".'
+} else {
+    Write-Host " Zuschauen (alle Streams): https://$Domain/"
+    Write-Host ' Streamen: Doppelklick auf die DESKTOP-Verknuepfung "Stream starten" (nicht auf stream.ps1 im Paket), Bildschirm oder Fenster waehlen, fertig.'
+    Write-Host ' Kamera:   im Auswahlfenster "Kamera zusaetzlich senden" oder "Nur Kamera", im LIVE-Fenster jederzeit an/aus.'
+    if ($voiceUrl) { Write-Host ' Voice:    Doppelklick auf "Voice" (oder Knopf "Voice beitreten" auf der Website / im LIVE-Fenster), Mumble verbindet sich von selbst.' }
+}
 Write-Host ' Hotkeys im Stream:    Strg+Alt+1/2 = Monitor 1/2, Strg+Alt+3 = Auswahl-Szene'
 Write-Host '==================================================================' -ForegroundColor Cyan
-if (-not $Update) { Read-Host 'Enter zum Beenden' | Out-Null }
+# App starten: nach dem Setup von Hand oder wenn die App selbst das Setup angestossen hat. Beim Update durch den alten
+# Launcher (ohne -AppPid) startet dieser danach stream.ps1, das an die App weiterreicht.
+if ($appInstalled -and ($AppPid -or -not $Update)) { Start-InstalledApp }
+if (-not $Update) { if ($AppPid -and $appInstalled) { Start-Sleep 4 } else { Read-Host 'Enter zum Beenden' | Out-Null } }

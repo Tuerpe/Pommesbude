@@ -5,3 +5,5 @@ PRIVATE*.md
 dist
 *.zip
 *.db
+app/bin
+app/obj
