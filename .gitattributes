@@ -1,3 +1,3 @@
-* text=auto
-*.ps1 text eol=crlf
-*.sh text eol=lf
+# Batch-Dateien brauchen CRLF, auch wenn das Repo unter Linux ausgecheckt wird (der Server packt Setup.cmd ins Client-Paket;
+# mit reinen LF-Zeilenenden findet cmd.exe Sprungmarken nicht zuverlaessig).
+*.cmd text eol=crlf
